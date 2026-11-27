@@ -1,0 +1,139 @@
+import pandas as pd
+import numpy as np
+
+
+def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+
+    df["ema20"] = df["close"].ewm(span=20, adjust=False).mean()
+    df["ema50"] = df["close"].ewm(span=50, adjust=False).mean()
+
+    ema12 = df["close"].ewm(span=12, adjust=False).mean()
+    ema26 = df["close"].ewm(span=26, adjust=False).mean()
+
+    df["macd"] = ema12 - ema26
+    df["macd_signal"] = df["macd"].ewm(span=9, adjust=False).mean()
+    df["macd_hist"] = df["macd"] - df["macd_signal"]
+
+    delta = df["close"].diff()
+    gain = delta.clip(lower=0).rolling(14).mean()
+    loss = (-delta.clip(upper=0)).rolling(14).mean()
+
+    rs = gain / loss.replace(0, np.nan)
+    df["rsi"] = 100 - (100 / (1 + rs))
+
+    prev_close = df["close"].shift(1)
+    true_range = pd.concat([
+        df["high"] - df["low"],
+        (df["high"] - prev_close).abs(),
+        (df["low"] - prev_close).abs(),
+    ], axis=1).max(axis=1)
+
+    df["atr"] = true_range.ewm(alpha=1 / 14, adjust=False).mean()
+    df["vol_ma20"] = df["volume"].rolling(20).mean()
+
+    return df
+
+
+def generate_signals(df: pd.DataFrame) -> pd.DataFrame:
+    df = add_indicators(df)
+
+    trend_up = (df["close"] > df["ema50"]) & (df["ema20"] > df["ema50"])
+    trend_down = (df["close"] < df["ema50"]) & (df["ema20"] < df["ema50"])
+
+    macd_up = (
+        (df["macd"] > df["macd_signal"])
+        & (df["macd"].shift(1) <= df["macd_signal"].shift(1))
+    )
+
+    macd_down = (
+        (df["macd"] < df["macd_signal"])
+        & (df["macd"].shift(1) >= df["macd_signal"].shift(1))
+    )
+
+    rsi_up = (
+        (df["rsi"] > 50)
+        & (df["rsi"].shift(1) <= 50)
+        & (df["rsi"] < 75)
+    )
+
+    rsi_down = (
+        (df["rsi"] < 50)
+        & (df["rsi"].shift(1) >= 50)
+        & (df["rsi"] > 25)
+    )
+
+    volume_ok = df["volume"] > 1.2 * df["vol_ma20"]
+
+    df["signal"] = "HOLD"
+    df.loc[trend_up & macd_up & rsi_up & volume_ok, "signal"] = "BUY"
+    df.loc[trend_down & macd_down & rsi_down & volume_ok, "signal"] = "SELL"
+
+    df["entry_price"] = np.where(
+        df["signal"].isin(["BUY", "SELL"]),
+        df["close"],
+        np.nan,
+    )
+
+    df["stop_loss"] = np.where(
+        df["signal"] == "BUY",
+        df["close"] - 2 * df["atr"],
+        np.where(
+            df["signal"] == "SELL",
+            df["close"] + 2 * df["atr"],
+            np.nan,
+        ),
+    )
+
+    df["take_profit"] = np.where(
+        df["signal"] == "BUY",
+        df["close"] + 3 * df["atr"],
+        np.where(
+            df["signal"] == "SELL",
+            df["close"] - 3 * df["atr"],
+            np.nan,
+        ),
+    )
+
+    return df
+
+
+def scan_watchlist(watchlist: dict, history_loader) -> pd.DataFrame:
+    results = []
+
+    for stock_id, stock_name in watchlist.items():
+        try:
+            history = history_loader(stock_id)
+
+            if history.empty or len(history) < 60:
+                continue
+
+            signals = generate_signals(history)
+            latest = signals.iloc[-1]
+
+            results.append({
+                "stock_id": stock_id,
+                "stock_name": stock_name,
+                "date": latest.name.date(),
+                "close": round(latest["close"], 2),
+                "signal": latest["signal"],
+                "rsi": round(latest["rsi"], 1),
+                "atr": round(latest["atr"], 2),
+                "entry_price": (
+                    round(latest["entry_price"], 2)
+                    if pd.notna(latest["entry_price"]) else None
+                ),
+                "stop_loss": (
+                    round(latest["stop_loss"], 2)
+                    if pd.notna(latest["stop_loss"]) else None
+                ),
+                "take_profit": (
+                    round(latest["take_profit"], 2)
+                    if pd.notna(latest["take_profit"]) else None
+                ),
+            })
+
+        except Exception:
+            continue
+
+    return pd.DataFrame(results)
